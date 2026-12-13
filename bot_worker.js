@@ -645,14 +645,86 @@ const STATUS_ALERT_TTL = 60 * 60 * 1000; // dedup window for one status' delete 
 const _reactedStatus = new Map();  // status content signature -> ts (one reaction per unique status)
 const STATUS_REACT_TTL = 60 * 60 * 1000; // dedup window for one status reaction
 const antilinkWarns = new Map(); // anti-link: "jid:sender" -> strike count (1-2=warned, 3=kick)
-const aiReplyCooldown = new Map(); // cooldown key -> last reply timestamp
-const aiRepliesInFlight = new Set();
-const MAX_AI_IN_FLIGHT = 2;
-const AI_REPLY_COOLDOWN_MS = 4000;
-setInterval(() => {
-    const now = Date.now();
-    for (const [k, t] of aiReplyCooldown) if (now - t > 60000) aiReplyCooldown.delete(k);
-}, 60000).unref?.();
+// ---- Private-chat AI replies: every message is answered, none dropped ----
+// Messages from one chat wait in that chat's queue and are answered in order.
+// A short window merges quick bursts ("hey", "u there") into one reply.
+const AI_BATCH_WINDOW_MS = 2000;
+const aiQueues = new Map(); // chat jid -> { items, timer, running }
+const STICKER_DIR = require('path').join(__dirname, 'stickers');
+
+function enqueueAIReply(job) {
+    let q = aiQueues.get(job.jid);
+    if (!q) { q = { items: [], timer: null, running: false }; aiQueues.set(job.jid, q); }
+    q.items.push(job);
+    if (q.timer) clearTimeout(q.timer);
+    q.timer = setTimeout(() => { q.timer = null; drainAIQueue(job.jid); }, AI_BATCH_WINDOW_MS);
+}
+
+async function drainAIQueue(jid) {
+    const q = aiQueues.get(jid);
+    if (!q || q.running || q.items.length === 0) return;
+    q.running = true;
+    try {
+        while (q.items.length) {
+            const batch = q.items.splice(0, q.items.length);
+            const input = batch.map(j => j.text).join('\n');
+            await answerAIBatch(batch, input);
+        }
+    } finally {
+        q.running = false;
+        if (q.items.length === 0 && !q.timer) aiQueues.delete(jid);
+    }
+}
+
+function listStickerNames() {
+    try {
+        return require('fs').readdirSync(STICKER_DIR)
+            .filter(f => f.toLowerCase().endsWith('.webp'))
+            .map(f => f.slice(0, -5).toLowerCase());
+    } catch { return []; }
+}
+
+function parseStickerReply(reply) {
+    const tag = reply.match(/\[STICKER:([a-z0-9_-]+)\]/i);
+    const text = reply.replace(/\[STICKER:[a-z0-9_-]+\]/gi, '').trim();
+    let sticker = null;
+    if (tag) {
+        const file = require('path').join(STICKER_DIR, tag[1].toLowerCase() + '.webp');
+        if (require('fs').existsSync(file)) sticker = file;
+    }
+    return { text, sticker };
+}
+
+async function answerAIBatch(batch, input) {
+    const last = batch[batch.length - 1];
+    const { sock, jid, userSettings } = last;
+    if (last.isCurrent && !last.isCurrent()) return;
+    let groqTimeout = null;
+    try {
+        try { await sock.sendPresenceUpdate('composing', jid); } catch (e) {}
+        const reply = await Promise.race([
+            askGroq(jid, input, last.pushName, {
+                botName: (userSettings.botName || '').trim() || sock.user?.name || 'Alex',
+                instructions: userSettings.botInstructions,
+                participant: last.participant,
+                stickers: listStickerNames()
+            }),
+            new Promise((_, reject) => {
+                groqTimeout = setTimeout(() => reject(new Error('Groq timeout')), 30000);
+            })
+        ]);
+        if (!reply || (last.isCurrent && !last.isCurrent())) return;
+        const { text, sticker } = parseStickerReply(reply);
+        if (text) await sock.sendMessage(jid, { text }, { quoted: last.quoted });
+        if (sticker) await sock.sendMessage(jid, { sticker: { url: sticker } });
+        console.log(`[AutoReply] Replied to ${last.pushName || jid} in Private${sticker ? ' (+sticker)' : ''}`);
+    } catch (err) {
+        console.error('[AutoReply] Error:', err.message);
+    } finally {
+        if (groqTimeout) clearTimeout(groqTimeout);
+        try { await sock.sendPresenceUpdate('paused', jid); } catch (e) {}
+    }
+}
 
 
 // Periodic in-memory cache purge (every 2 days) so long-running bots don't
@@ -1531,7 +1603,7 @@ async function start() {
                         console.error('[AutoReply] Voice transcribe error:', e.message);
                     }
                 }
-                const chatInput = (msgText.trim() || voiceText);
+                const chatInput = (msgText.trim() || voiceText || (m.message.stickerMessage ? '[sent you a sticker]' : ''));
 
                 if (!gateAllowed) continue;
 
@@ -1552,60 +1624,18 @@ async function start() {
                     const isMentioned = botMentioned || numberInText;
 
                     // Skip group messages unless group AI is enabled AND bot is mentioned
-                    if (isGroup && (!userSettings.groupChatAI || !isMentioned)) continue;
+                    if (isGroup) continue; // private chats only
 
-                    // Basic AI reply cooldown to reduce spam/loops
-                    const aiCooldownKey = isGroup ? `${jid}:${m.key.participant || senderNum || ''}` : jid;
-                    const nowTs = Date.now();
-                    const lastTs = aiReplyCooldown.get(aiCooldownKey) || 0;
-                    if (nowTs - lastTs < AI_REPLY_COOLDOWN_MS || aiRepliesInFlight.has(aiCooldownKey) || aiRepliesInFlight.size >= MAX_AI_IN_FLIGHT) continue;
-                    aiReplyCooldown.set(aiCooldownKey, nowTs);
-                    aiRepliesInFlight.add(aiCooldownKey);
-
-                    // 3s head start so the owner's phone notification can show
-                    // before the bot reads the chat and replies
-                    if (!delayDone) {
-                        await new Promise(r => setTimeout(r, 3000));
-                        delayDone = true;
-                    }
-
-                    let groqTimeout = null;
-                    try {
-                        // Presence pokes are cosmetic — a failure here must not
-                        // abort the whole AI reply
-                        if (!require('./lib/notification-presence')(userSettings.presence)) {
-                            try { await sock.sendPresenceUpdate('composing', jid); } catch (e) {}
-                        }
-
-                        const reply = await Promise.race([
-                            askGroq(jid, chatInput, m.pushName, {
-                                botName: (userSettings.botName || '').trim() || sock.user?.name || 'Alex',
-                                instructions: userSettings.botInstructions,
-                                participant: m.key.participant
-                            }),
-                            new Promise((_, reject) => {
-                                groqTimeout = setTimeout(() => reject(new Error('Groq timeout')), 30000);
-                            })
-                        ]);
-                        if (reply && currentSocket === sock) {
-                            const replyOpts = { text: reply };
-                            if (isGroup) {
-                                // @mention with the real number — a LID participant
-                                // in the mention list silently fails to tag anyone
-                                const senderPn = await resolveAuthorJid(sock, m.key);
-                                replyOpts.mentions = [senderPn || m.key.participant || jid];
-                            }
-                            await sock.sendMessage(jid, replyOpts, { quoted: m });
-                            aiReplyCooldown.set(aiCooldownKey, Date.now());
-                            console.log(`[AutoReply] Replied to ${m.pushName || jid} in ${isGroup ? 'Group' : 'Private'}`);
-                        }
-                    } catch (err) {
-                        console.error('[AutoReply] Error:', err.message);
-                    } finally {
-                        aiRepliesInFlight.delete(aiCooldownKey);
-                        if (groqTimeout) clearTimeout(groqTimeout);
-                        try { await sock.sendPresenceUpdate('paused', jid); } catch (e) {}
-                    }
+                    enqueueAIReply({
+                        sock,
+                        jid,
+                        text: chatInput,
+                        quoted: m,
+                        pushName: m.pushName,
+                        participant: m.key.participant,
+                        userSettings,
+                        isCurrent: () => currentSocket === sock
+                    });
                 }
             }
             } catch (err) {
